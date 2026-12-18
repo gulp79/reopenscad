@@ -1548,7 +1548,9 @@ impl WorkspaceStore {
             file.write_all(&bytes)?;
             file.sync_all()?;
             fs::rename(&temporary_path, &final_path)?;
-            fs::File::open(&self.root)?.sync_all()
+            #[cfg(unix)]
+            fs::File::open(&self.root)?.sync_all()?;
+            Ok(())
         })();
         if result.is_err() {
             let _ = fs::remove_file(&temporary_path);

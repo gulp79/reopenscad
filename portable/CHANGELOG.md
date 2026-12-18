@@ -16,7 +16,9 @@ This fork adds minimal, additive Windows x64 portable packaging around upstream 
 
 ## Upstream-owned files modified
 
-None (`git diff` is empty).
+| Path | Change | Reason | Merge impact |
+| --- | --- | --- | --- |
+| `web/backend/src/main.rs` | Guard `fs::File::open(&self.root)?.sync_all()` in `persist` (line 1551) with `#[cfg(unix)]` | `fs::File::open` on a directory fails on Windows with `Access is denied. (os error 5)`, blocking `POST /api/designs` | Low; keep `#[cfg(unix)]` if upstream has not fixed Windows directory `sync_all` |
 
 ## Assumptions to recheck after every upstream merge
 
