@@ -1,0 +1,182 @@
+name: Windows Portable
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build-windows-portable:
+    name: Build Windows x64 Portable ZIP
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust stable toolchain (MSVC x64)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+
+      - name: Print toolchain versions
+        shell: pwsh
+        run: |
+          rustc --version
+          cargo --version
+
+      - name: Build reopenscad-server release binary
+        shell: pwsh
+        run: |
+          cargo build --release --locked --manifest-path web/backend/Cargo.toml
+
+      - name: Stage ReOpenSCAD-Portable directory and verify assets
+        shell: pwsh
+        run: |
+          Set-StrictMode -Version Latest
+          $ErrorActionPreference = 'Stop'
+
+          $stageRoot = Join-Path $env:RUNNER_TEMP 'stage\ReOpenSCAD-Portable'
+          if (Test-Path -LiteralPath $stageRoot) {
+            Remove-Item -LiteralPath $stageRoot -Recurse -Force
+          }
+          New-Item -ItemType Directory -Path $stageRoot -Force | Out-Null
+
+          $exeSource = 'web/backend/target/release/reopenscad-server.exe'
+          if (-not (Test-Path -LiteralPath $exeSource -PathType Leaf)) {
+            throw "Expected release binary not found: $exeSource"
+          }
+
+          $requiredRootFiles = @(
+            @{ Source = $exeSource; Dest = 'reopenscad-server.exe' },
+            @{ Source = 'portable/windows/Start-ReOpenSCAD.cmd'; Dest = 'Start-ReOpenSCAD.cmd' },
+            @{ Source = 'portable/windows/README-PORTABLE.md'; Dest = 'README-PORTABLE.md' },
+            @{ Source = 'LICENSE'; Dest = 'LICENSE' }
+          )
+
+          foreach ($item in $requiredRootFiles) {
+            if (-not (Test-Path -LiteralPath $item.Source -PathType Leaf)) {
+              throw "Required portable root file not found: $($item.Source)"
+            }
+            Copy-Item -LiteralPath $item.Source -Destination (Join-Path $stageRoot $item.Dest) -Force
+          }
+
+          New-Item -ItemType Directory -Path (Join-Path $stageRoot 'data') -Force | Out-Null
+
+          $webDest = Join-Path $stageRoot 'web'
+          New-Item -ItemType Directory -Path $webDest -Force | Out-Null
+
+          $requiredWebFiles = @(
+            'web/index.html',
+            'web/app.js',
+            'web/styles.css',
+            'web/legacy-assets/icons/reopenscad.svg',
+            'web/media/reopenscad-ad.mp4',
+            'web/media/reopenscad-ad.webm',
+            'web/media/reopenscad-ad-poster.jpg',
+            'web/media/landing-multipart.png',
+            'web/examples/manifest.json'
+          )
+
+          foreach ($relPath in $requiredWebFiles) {
+            if (-not (Test-Path -LiteralPath $relPath -PathType Leaf)) {
+              throw "Required runtime web asset not found: $relPath"
+            }
+            $relativeSubPath = $relPath.Substring('web/'.Length)
+            $destPath = Join-Path $webDest $relativeSubPath
+            $destDir = Split-Path -Path $destPath -Parent
+            New-Item -ItemType Directory -Path $destDir -Force | Out-Null
+            Copy-Item -LiteralPath $relPath -Destination $destPath -Force
+          }
+
+          $logosDest = Join-Path $webDest 'logos'
+          New-Item -ItemType Directory -Path $logosDest -Force | Out-Null
+          $logoFiles = @(Get-ChildItem -LiteralPath 'web/logos' -Filter '*.svg' -File)
+          if ($logoFiles.Count -eq 0) {
+            throw 'No SVG files found in web/logos'
+          }
+          foreach ($file in $logoFiles) {
+            Copy-Item -LiteralPath $file.FullName -Destination (Join-Path $logosDest $file.Name) -Force
+          }
+
+          $examplesDest = Join-Path $webDest 'examples'
+          New-Item -ItemType Directory -Path $examplesDest -Force | Out-Null
+          $scadFiles = @(Get-ChildItem -LiteralPath 'web/examples' -Filter '*.scad' -File)
+          $pngFiles = @(Get-ChildItem -LiteralPath 'web/examples' -Filter '*.png' -File)
+          if ($scadFiles.Count -eq 0 -or $pngFiles.Count -eq 0) {
+            throw "Expected .scad and .png example files in web/examples (found $($scadFiles.Count) .scad, $($pngFiles.Count) .png)"
+          }
+          foreach ($file in ($scadFiles + $pngFiles)) {
+            Copy-Item -LiteralPath $file.FullName -Destination (Join-Path $examplesDest $file.Name) -Force
+          }
+
+          $buildDateUtc = (Get-Date).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ')
+          $rustcVersion = (& rustc --version).Trim()
+          $cargoVersion = (& cargo --version).Trim()
+          $buildInfo = @(
+            'ReOpenSCAD Portable (Windows x64)'
+            "Commit SHA: $env:GITHUB_SHA"
+            "Ref: $env:GITHUB_REF_NAME"
+            "Build Date (UTC): $buildDateUtc"
+            'Target: x86_64-pc-windows-msvc'
+            "Compiler: $rustcVersion"
+            "Cargo: $cargoVersion"
+          ) -join "`r`n"
+          [System.IO.File]::WriteAllText((Join-Path $stageRoot 'BUILD-INFO.txt'), $buildInfo + "`r`n", [System.Text.UTF8Encoding]::new($false))
+
+          Write-Host "Staged $($logoFiles.Count) logos, $($scadFiles.Count) example .scad files, $($pngFiles.Count) example .png files."
+
+      - name: Run Windows portable smoke tests on staged directory
+        shell: pwsh
+        run: |
+          $stageRoot = Join-Path $env:RUNNER_TEMP 'stage\ReOpenSCAD-Portable'
+          $logDir = Join-Path $env:GITHUB_WORKSPACE 'dist\smoke-logs'
+          & portable/windows/smoke-test.ps1 -StagedDir $stageRoot -Port 5185 -TimeoutSeconds 20 -LogDir $logDir
+
+      - name: Upload smoke test logs on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ReOpenSCAD-Portable-Smoke-Logs
+          path: dist/smoke-logs/
+          retention-days: 7
+          if-no-files-found: ignore
+
+      - name: Create portable ZIP and SHA-256 checksum
+        shell: pwsh
+        run: |
+          Set-StrictMode -Version Latest
+          $ErrorActionPreference = 'Stop'
+
+          $stageRoot = Join-Path $env:RUNNER_TEMP 'stage\ReOpenSCAD-Portable'
+          $distDir = Join-Path $env:GITHUB_WORKSPACE 'dist'
+          New-Item -ItemType Directory -Path $distDir -Force | Out-Null
+
+          $zipName = 'ReOpenSCAD-Portable-Windows-x64.zip'
+          $zipPath = Join-Path $distDir $zipName
+          if (Test-Path -LiteralPath $zipPath) {
+            Remove-Item -LiteralPath $zipPath -Force
+          }
+
+          Compress-Archive -LiteralPath $stageRoot -DestinationPath $zipPath -CompressionLevel Optimal
+          if (-not (Test-Path -LiteralPath $zipPath -PathType Leaf)) {
+            throw "Failed to create ZIP archive: $zipPath"
+          }
+
+          $hash = (Get-FileHash -LiteralPath $zipPath -Algorithm SHA256).Hash.ToLowerInvariant()
+          $checksumPath = Join-Path $distDir "$zipName.sha256"
+          [System.IO.File]::WriteAllText($checksumPath, "$hash  $zipName`r`n", [System.Text.UTF8Encoding]::new($false))
+
+          Write-Host "Created $zipName ($((Get-Item -LiteralPath $zipPath).Length) bytes)"
+          Write-Host "SHA-256: $hash"
+
+      - name: Upload portable ZIP and checksum artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: ReOpenSCAD-Portable-Windows-x64
+          path: |
+            dist/ReOpenSCAD-Portable-Windows-x64.zip
+            dist/ReOpenSCAD-Portable-Windows-x64.zip.sha256
+          retention-days: 14
+          if-no-files-found: error
