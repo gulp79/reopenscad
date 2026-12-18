@@ -1,6 +1,14 @@
 # ReOpenSCAD
 
-As SaaS: [reopenscad.com](https://reopenscad.com)
+## Windows portable releases
+
+Releases from this fork are self-contained **portable builds for Windows x64** (Windows 10/11), with no installer and no administrator rights required.
+
+1. Download the ZIP archive from the [Releases](../../releases) page.
+2. Extract the whole archive to a user-writable folder (paths with spaces are fine).
+3. Run `Start-ReOpenSCAD.cmd` by double-clicking it. **Do not start `reopenscad-server.exe` directly**: the launcher starts the local server on `127.0.0.1:5180` and opens the app in your default browser.
+
+Close the launcher console window (or press `Ctrl+C`) to stop the server. All app data is kept inside the extracted folder's `data\` directory; delete the folder to remove everything. See [`portable/windows/README-PORTABLE.md`](portable/windows/README-PORTABLE.md) for details.
 
 OpenSCAD in the browser, rebuilt from scratch — a modern web workbench on top
 of an independent Rust geometry engine. No OpenSCAD binary, no OpenSCAD
