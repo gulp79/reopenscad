@@ -53,8 +53,8 @@ function Start-PortableServer {
 
     $psi.Environment['REOPENSCAD_WEB_ROOT'] = $webPath
     $psi.Environment['REOPENSCAD_DATA_DIR'] = $DataPath
-    $psi.Environment['DATABASE_URL'] = ''
-    $psi.Environment['REOPENSCAD_PUBLIC_ORIGIN'] = ''
+    $psi.Environment.Remove('DATABASE_URL') | Out-Null
+    $psi.Environment.Remove('REOPENSCAD_PUBLIC_ORIGIN') | Out-Null
 
     $proc = [System.Diagnostics.Process]::new()
     $proc.StartInfo = $psi
