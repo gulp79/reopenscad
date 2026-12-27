@@ -1,268 +1,387 @@
-[CmdletBinding()]
+<#
+.SYNOPSIS
+    Smoke-tests a staged ReOpenSCAD v2 Windows x64 portable package.
+
+.DESCRIPTION
+    Copies the staged portable directory into a temporary path containing spaces,
+    then verifies:
+    - Required package files are present.
+    - CLI commands: --help, guide, check (pass + expected failure), info, render (PNG), export (STL).
+    - Embedded viewer server: /api/viewer, /, /style.css, /js/main.js, /icon.svg, /api/designs.
+    - Portable state persistence under data\cache\reopenscad\ (XDG_CACHE_HOME).
+    - Clean shutdown via POST /api/quit (using X-Viewer-Token without logging it) and restart persistence.
+
+    Does not modify the staged directory or write outside the temporary test directory.
+
+.PARAMETER StagedDir
+    Path to the staged portable folder containing reopenscad.exe.
+
+.PARAMETER Port
+    Loopback port for temporary viewer verification (default: 7385).
+
+.PARAMETER TimeoutSeconds
+    Maximum wait time for the viewer HTTP server to become ready (default: 25).
+
+.PARAMETER LogDir
+    Optional directory where viewer stdout/stderr logs are saved.
+
+.PARAMETER KeepTemp
+    Keep the temporary copy after completion for inspection.
+
+.EXAMPLE
+    .\portable\windows\smoke-test.ps1 -StagedDir .\dist\ReOpenSCAD-Portable-Windows-x64
+
+.PREREQUISITES
+    Windows with PowerShell 5.1 or PowerShell 7. No administrator privileges required.
+
+.EXIT CODES
+    0 - All smoke tests passed.
+    2 - Invalid input or missing prerequisite; tests were not executed.
+    3 - One or more smoke tests failed.
+
+.ROLLBACK
+    The script operates exclusively inside a temporary copy and removes it automatically unless -KeepTemp is passed.
+#>
+[CmdletBinding(SupportsShouldProcess)]
 param(
-    [Parameter(Mandatory = $true)]
+    [Parameter(Mandatory)]
+    [ValidateNotNullOrEmpty()]
     [string]$StagedDir,
 
-    [int]$Port = 5185,
+    [ValidateRange(1, 65535)]
+    [int]$Port = 7385,
 
-    [int]$TimeoutSeconds = 20,
+    [ValidateRange(5, 120)]
+    [int]$TimeoutSeconds = 25,
 
-    [string]$LogDir = ''
+    [string]$LogDir = '',
+
+    [switch]$KeepTemp
 )
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 
-if (-not (Test-Path -LiteralPath $StagedDir -PathType Container)) {
-    throw "Staged directory not found: $StagedDir"
-}
-
-$resolvedStage = (Resolve-Path -LiteralPath $StagedDir).Path
-$tempBase = if ($env:RUNNER_TEMP) { $env:RUNNER_TEMP } else { [System.IO.Path]::GetTempPath() }
-$testParent = Join-Path $tempBase ("ReOpenSCAD Smoke Test " + [Guid]::NewGuid().ToString('N').Substring(0, 8))
-$testRoot = Join-Path $testParent 'Portable App'
-
-if ([string]::IsNullOrWhiteSpace($LogDir)) {
-    $LogDir = Join-Path $tempBase 'reopenscad-smoke-logs'
-}
-New-Item -ItemType Directory -Path $LogDir -Force | Out-Null
-
-$script:ServerProcess = $null
-
-function Start-PortableServer {
+function Write-Log {
     param(
-        [Parameter(Mandatory = $true)][string]$RootPath,
-        [Parameter(Mandatory = $true)][string]$DataPath,
-        [Parameter(Mandatory = $true)][int]$ListenPort,
-        [Parameter(Mandatory = $true)][int]$ReadyTimeoutSeconds,
-        [Parameter(Mandatory = $true)][string]$StdoutPath,
-        [Parameter(Mandatory = $true)][string]$StderrPath
+        [Parameter(Mandatory)][string]$Level,
+        [Parameter(Mandatory)][string]$Message
+    )
+    $ts = [DateTime]::UtcNow.ToString('yyyy-MM-ddTHH:mm:ssZ')
+    Write-Host "[$ts] [$Level] $Message"
+}
+
+function Assert-SafeTargetPath {
+    param([Parameter(Mandatory)][string]$PathValue)
+
+    if ([string]::IsNullOrWhiteSpace($PathValue)) {
+        throw "Path must not be empty or whitespace."
+    }
+    $resolved = [IO.Path]::GetFullPath($PathValue).TrimEnd('\')
+    $root = [IO.Path]::GetPathRoot($resolved).TrimEnd('\')
+    if ($resolved -eq $root) {
+        throw "Refusing to use drive root '$resolved'."
+    }
+    $blocked = @(
+        $env:SystemRoot,
+        $env:ProgramFiles,
+        ${env:ProgramFiles(x86)},
+        $env:USERPROFILE
+    ) | Where-Object { -not [string]::IsNullOrWhiteSpace($_) } | ForEach-Object { $_.TrimEnd('\') }
+
+    foreach ($b in $blocked) {
+        if ($resolved -ieq $b) {
+            throw "Refusing to use protected directory '$resolved'."
+        }
+    }
+    return $resolved
+}
+
+function Invoke-CliCheck {
+    param(
+        [Parameter(Mandatory)][string]$ExePath,
+        [Parameter(Mandatory)][string[]]$Arguments,
+        [Parameter(Mandatory)][int]$ExpectedExitCode,
+        [Parameter(Mandatory)][string]$WorkDir,
+        [Parameter(Mandatory)][string]$Label
     )
 
-    $exePath = Join-Path $RootPath 'reopenscad-server.exe'
-    $webPath = Join-Path $RootPath 'web'
-
-    $psi = [System.Diagnostics.ProcessStartInfo]::new()
-    $psi.FileName = $exePath
-    $psi.Arguments = "--host 127.0.0.1 --port $ListenPort"
-    $psi.WorkingDirectory = $RootPath
-    $psi.UseShellExecute = $false
-    $psi.CreateNoWindow = $true
-    $psi.RedirectStandardOutput = $true
-    $psi.RedirectStandardError = $true
-
-    $psi.Environment['REOPENSCAD_WEB_ROOT'] = $webPath
-    $psi.Environment['REOPENSCAD_DATA_DIR'] = $DataPath
-    $psi.Environment.Remove('DATABASE_URL') | Out-Null
-    $psi.Environment.Remove('REOPENSCAD_PUBLIC_ORIGIN') | Out-Null
-
-    $proc = [System.Diagnostics.Process]::new()
-    $proc.StartInfo = $psi
-    if (-not $proc.Start()) {
-        throw "Failed to start $exePath"
+    Write-Log 'INFO' "CLI [$Label]: reopenscad.exe $($Arguments -join ' ')"
+    $previousLocation = Get-Location
+    try {
+        Set-Location -LiteralPath $WorkDir
+        $output = & $ExePath @Arguments 2>&1
+        $exitCode = $LASTEXITCODE
+    } finally {
+        Set-Location -LiteralPath $previousLocation
     }
-    $script:ServerProcess = $proc
 
-    $stdoutTask = $proc.StandardOutput.ReadToEndAsync()
-    $stderrTask = $proc.StandardError.ReadToEndAsync()
+    if ($exitCode -ne $ExpectedExitCode) {
+        $text = ($output | Out-String).Trim()
+        throw "CLI [$Label] exited with $exitCode (expected $ExpectedExitCode). Output: $text"
+    }
+    return ($output | Out-String)
+}
 
-    $healthUrl = "http://127.0.0.1:$ListenPort/api/health"
-    $deadline = (Get-Date).AddSeconds($ReadyTimeoutSeconds)
-    $ready = $false
+function Wait-ForViewer {
+    param(
+        [Parameter(Mandatory)][int]$ViewerPort,
+        [Parameter(Mandatory)][int]$WaitSeconds
+    )
 
-    while ((Get-Date) -lt $deadline) {
-        if ($proc.HasExited) {
-            break
-        }
+    $deadline = [DateTime]::UtcNow.AddSeconds($WaitSeconds)
+    $uri = "http://127.0.0.1:$ViewerPort/api/viewer"
+    while ([DateTime]::UtcNow -lt $deadline) {
         try {
-            $resp = Invoke-WebRequest -UseBasicParsing -Uri $healthUrl -TimeoutSec 2
-            if ($resp.StatusCode -eq 200) {
-                $healthJson = $resp.Content | ConvertFrom-Json
-                if ($healthJson.ok -eq $true) {
-                    $ready = $true
-                    break
-                }
+            $resp = Invoke-RestMethod -Uri $uri -Method Get -TimeoutSec 2
+            if ($resp.viewer -eq 'reopenscad') {
+                return
             }
         } catch {
-            Start-Sleep -Milliseconds 300
+            Start-Sleep -Milliseconds 250
         }
     }
-
-    if (-not $ready) {
-        Stop-PortableServer -StdoutTask $stdoutTask -StderrTask $stderrTask -StdoutPath $StdoutPath -StderrPath $StderrPath
-        throw "Server failed to become ready at $healthUrl within $ReadyTimeoutSeconds s. See logs in $LogDir"
-    }
-
-    return @{
-        Process    = $proc
-        StdoutTask = $stdoutTask
-        StderrTask = $stderrTask
-    }
+    throw "Viewer did not respond with viewer='reopenscad' at $uri within $WaitSeconds s."
 }
 
-function Stop-PortableServer {
+function Start-PortableViewer {
     param(
-        $StdoutTask = $null,
-        $StderrTask = $null,
-        [string]$StdoutPath = '',
-        [string]$StderrPath = ''
+        [Parameter(Mandatory)][string]$ExePath,
+        [Parameter(Mandatory)][string]$DesignPath,
+        [Parameter(Mandatory)][int]$ViewerPort,
+        [Parameter(Mandatory)][string]$WorkDir,
+        [Parameter(Mandatory)][string]$StdOutPath,
+        [Parameter(Mandatory)][string]$StdErrPath
     )
 
-    if ($null -ne $script:ServerProcess) {
-        try {
-            if (-not $script:ServerProcess.HasExited) {
-                $script:ServerProcess.Kill()
-                $script:ServerProcess.WaitForExit(5000) | Out-Null
+    $argList = @('open', "`"$DesignPath`"", '--port', "$ViewerPort", '--no-browser')
+    $proc = Start-Process -FilePath $ExePath `
+        -ArgumentList $argList `
+        -WorkingDirectory $WorkDir `
+        -RedirectStandardOutput $StdOutPath `
+        -RedirectStandardError $StdErrPath `
+        -PassThru `
+        -NoNewWindow
+    return $proc
+}
+
+function Stop-PortableViewer {
+    param(
+        [Parameter(Mandatory)][System.Diagnostics.Process]$Process,
+        [Parameter(Mandatory)][int]$ViewerPort,
+        [Parameter(Mandatory)][string]$StateDir
+    )
+
+    if (-not $Process.HasExited) {
+        $infoFile = Join-Path $StateDir "viewer-$ViewerPort.json"
+        if (Test-Path -LiteralPath $infoFile -PathType Leaf) {
+            try {
+                $info = Get-Content -LiteralPath $infoFile -Raw -Encoding utf8 | ConvertFrom-Json
+                if ($null -ne $info.token -and -not [string]::IsNullOrWhiteSpace([string]$info.token)) {
+                    $headers = @{ 'X-Viewer-Token' = [string]$info.token }
+                    Invoke-RestMethod -Uri "http://127.0.0.1:$ViewerPort/api/quit" -Method Post -Headers $headers -TimeoutSec 3 | Out-Null
+                    $null = $Process.WaitForExit(5000)
+                }
+            } catch {
+                Write-Log 'WARN' "Graceful /api/quit failed ($($_.Exception.Message)); falling back to process stop."
             }
-        } finally {
-            $script:ServerProcess.Dispose()
-            $script:ServerProcess = $null
         }
     }
 
-    if ($null -ne $StdoutTask -and -not [string]::IsNullOrWhiteSpace($StdoutPath)) {
-        try {
-            $StdoutTask.Wait(2000) | Out-Null
-            if ($StdoutTask.IsCompletedSuccessfully) {
-                [System.IO.File]::WriteAllText($StdoutPath, $StdoutTask.Result, [System.Text.UTF8Encoding]::new($false))
-            }
-        } catch {}
-    }
-
-    if ($null -ne $StderrTask -and -not [string]::IsNullOrWhiteSpace($StderrPath)) {
-        try {
-            $StderrTask.Wait(2000) | Out-Null
-            if ($StderrTask.IsCompletedSuccessfully) {
-                [System.IO.File]::WriteAllText($StderrPath, $StderrTask.Result, [System.Text.UTF8Encoding]::new($false))
-            }
-        } catch {}
+    if (-not $Process.HasExited) {
+        Stop-Process -Id $Process.Id -Force -ErrorAction SilentlyContinue
+        $null = $Process.WaitForExit(3000)
     }
 }
 
-$run1 = $null
-$run2 = $null
+# Validate input preconditions (exit code 2 on failure)
+try {
+    $resolvedStaged = Assert-SafeTargetPath -PathValue $StagedDir
+    if (-not (Test-Path -LiteralPath $resolvedStaged -PathType Container)) {
+        throw "StagedDir does not exist or is not a directory: '$resolvedStaged'."
+    }
+} catch {
+    Write-Log 'ERROR' $_.Exception.Message
+    exit 2
+}
+
+$requiredFiles = @(
+    'reopenscad.exe',
+    'Start-ReOpenSCAD.cmd',
+    'README-PORTABLE.md',
+    'BUILD-INFO.txt',
+    'LICENSE',
+    'examples\starter-case.reopenscad',
+    'designs\README.md'
+)
+
+foreach ($rel in $requiredFiles) {
+    $p = Join-Path $resolvedStaged $rel
+    if (-not (Test-Path -LiteralPath $p -PathType Leaf)) {
+        Write-Log 'ERROR' "Missing required staged file: '$p'"
+        exit 2
+    }
+}
+
+if (-not $PSCmdlet.ShouldProcess($resolvedStaged, "Run portable smoke tests against temporary copy on 127.0.0.1:$Port")) {
+    exit 0
+}
+
+$tempBase = Join-Path ([IO.Path]::GetTempPath()) ("ReOpenSCAD Portable Smoke " + [Guid]::NewGuid().ToString('N').Substring(0, 8))
+$copyDir = Join-Path $tempBase 'app dir'
+$outDir = Join-Path $tempBase 'out dir'
+$effectiveLogDir = if ([string]::IsNullOrWhiteSpace($LogDir)) { Join-Path $tempBase 'logs' } else { [IO.Path]::GetFullPath($LogDir) }
+
+$prevXdgCache = $env:XDG_CACHE_HOME
+$prevNoUpdate = $env:REOPENSCAD_NO_UPDATE_CHECK
+$viewerProc = $null
 
 try {
-    Write-Host "Copying staged directory to path with spaces: $testRoot"
-    New-Item -ItemType Directory -Path $testRoot -Force | Out-Null
-    Copy-Item -Path (Join-Path $resolvedStage '*') -Destination $testRoot -Recurse -Force
+    New-Item -ItemType Directory -Force -Path $copyDir, $outDir, $effectiveLogDir | Out-Null
+    Write-Log 'INFO' "Copying staged package to path with spaces: '$copyDir'"
+    Copy-Item -Path (Join-Path $resolvedStaged '*') -Destination $copyDir -Recurse -Force
 
-    foreach ($required in @('reopenscad-server.exe', 'Start-ReOpenSCAD.cmd', 'README-PORTABLE.md', 'BUILD-INFO.txt', 'web\index.html')) {
-        $p = Join-Path $testRoot $required
-        if (-not (Test-Path -LiteralPath $p -PathType Leaf)) {
-            throw "Missing expected staged file: $p"
+    $exePath = Join-Path $copyDir 'reopenscad.exe'
+    $cacheRoot = Join-Path $copyDir 'data\cache'
+    $stateDir = Join-Path $cacheRoot 'reopenscad'
+    $starterDesign = Join-Path $copyDir 'examples\starter-case.reopenscad'
+    New-Item -ItemType Directory -Force -Path $cacheRoot | Out-Null
+
+    $env:XDG_CACHE_HOME = $cacheRoot
+    $env:REOPENSCAD_NO_UPDATE_CHECK = '1'
+
+    # 1. CLI --help and guide
+    $null = Invoke-CliCheck -ExePath $exePath -Arguments @('--help') -ExpectedExitCode 0 -WorkDir $copyDir -Label 'help'
+    $guideOut = Invoke-CliCheck -ExePath $exePath -Arguments @('guide') -ExpectedExitCode 0 -WorkDir $copyDir -Label 'guide'
+    if ([string]::IsNullOrWhiteSpace($guideOut)) {
+        throw "CLI [guide] returned empty output."
+    }
+
+    # 2. CLI check (pass text + pass json + expected wall failure)
+    $checkText = Invoke-CliCheck -ExePath $exePath -Arguments @('check', $starterDesign) -ExpectedExitCode 0 -WorkDir $copyDir -Label 'check-pass'
+    if ($checkText -notmatch 'PASS') {
+        throw "CLI [check-pass] did not report PASS. Output: $checkText"
+    }
+
+    $checkJsonRaw = Invoke-CliCheck -ExePath $exePath -Arguments @('check', $starterDesign, '--json') -ExpectedExitCode 0 -WorkDir $copyDir -Label 'check-json'
+    $null = $checkJsonRaw | ConvertFrom-Json
+
+    $null = Invoke-CliCheck -ExePath $exePath -Arguments @('check', $starterDesign, '-D', 'wall=1.2') -ExpectedExitCode 1 -WorkDir $copyDir -Label 'check-fail-expected'
+
+    # 3. CLI info
+    $infoOut = Invoke-CliCheck -ExePath $exePath -Arguments @('info', $starterDesign) -ExpectedExitCode 0 -WorkDir $copyDir -Label 'info'
+    if ([string]::IsNullOrWhiteSpace($infoOut)) {
+        throw "CLI [info] returned empty output."
+    }
+
+    # 4. CLI render -> PNG
+    $pngPath = Join-Path $outDir 'starter preview.png'
+    $null = Invoke-CliCheck -ExePath $exePath -Arguments @('render', $starterDesign, '-o', $pngPath, '--size', '640x480') -ExpectedExitCode 0 -WorkDir $copyDir -Label 'render-png'
+    if (-not (Test-Path -LiteralPath $pngPath -PathType Leaf)) {
+        throw "Rendered PNG not found: '$pngPath'"
+    }
+    $pngBytes = [IO.File]::ReadAllBytes($pngPath)
+    if ($pngBytes.Length -lt 100 -or $pngBytes[0] -ne 0x89 -or $pngBytes[1] -ne 0x50 -or $pngBytes[2] -ne 0x4E -or $pngBytes[3] -ne 0x47) {
+        throw "Rendered file is not a valid PNG: '$pngPath' ($($pngBytes.Length) bytes)"
+    }
+    Write-Log 'INFO' "Verified PNG render ($($pngBytes.Length) bytes)."
+
+    # 5. CLI export -> binary STL (2 parts: starter-Case.stl, starter-Lid.stl)
+    $stlBase = Join-Path $outDir 'starter.stl'
+    $null = Invoke-CliCheck -ExePath $exePath -Arguments @('export', $starterDesign, '-o', $stlBase) -ExpectedExitCode 0 -WorkDir $copyDir -Label 'export-stl'
+    foreach ($partFile in @('starter-Case.stl', 'starter-Lid.stl')) {
+        $partPath = Join-Path $outDir $partFile
+        if (-not (Test-Path -LiteralPath $partPath -PathType Leaf)) {
+            throw "Expected exported STL not found: '$partPath'"
         }
+        $len = (Get-Item -LiteralPath $partPath).Length
+        if ($len -le 84) {
+            throw "Exported STL is too small ($len bytes): '$partPath'"
+        }
+        Write-Log 'INFO' "Verified STL export '$partFile' ($len bytes)."
     }
 
-    $dataDir = Join-Path $testRoot 'data'
-    if (-not (Test-Path -LiteralPath $dataDir -PathType Container)) {
-        New-Item -ItemType Directory -Path $dataDir -Force | Out-Null
-    }
-
-    $stdout1 = Join-Path $LogDir 'server-run1-stdout.log'
-    $stderr1 = Join-Path $LogDir 'server-run1-stderr.log'
-    $stdout2 = Join-Path $LogDir 'server-run2-stdout.log'
-    $stderr2 = Join-Path $LogDir 'server-run2-stderr.log'
+    # 6. Viewer launch #1 & embedded assets verification
+    $stdOut1 = Join-Path $effectiveLogDir 'viewer-run1.stdout.log'
+    $stdErr1 = Join-Path $effectiveLogDir 'viewer-run1.stderr.log'
+    Write-Log 'INFO' "Starting viewer run #1 on 127.0.0.1:$Port"
+    $viewerProc = Start-PortableViewer -ExePath $exePath -DesignPath $starterDesign -ViewerPort $Port -WorkDir $copyDir -StdOutPath $stdOut1 -StdErrPath $stdErr1
+    Wait-ForViewer -ViewerPort $Port -WaitSeconds $TimeoutSeconds
 
     $baseUrl = "http://127.0.0.1:$Port"
-
-    Write-Host '--- Run 1: Starting packaged executable from path with spaces ---'
-    $run1 = Start-PortableServer -RootPath $testRoot -DataPath $dataDir -ListenPort $Port -ReadyTimeoutSeconds $TimeoutSeconds -StdoutPath $stdout1 -StderrPath $stderr1
-
-    Write-Host '1. Verifying UI and static assets...'
-    $indexResp = Invoke-WebRequest -UseBasicParsing -Uri "$baseUrl/" -TimeoutSec 5
+    $indexResp = Invoke-WebRequest -Uri "$baseUrl/" -UseBasicParsing -TimeoutSec 5
     if ($indexResp.StatusCode -ne 200 -or $indexResp.Content -notmatch 'ReOpenSCAD') {
-        throw "Unexpected response from $baseUrl/ (status $($indexResp.StatusCode))"
+        throw "GET / failed or did not contain ReOpenSCAD (HTTP $($indexResp.StatusCode))."
     }
 
-    foreach ($asset in @('/app.js', '/styles.css', '/legacy-assets/icons/reopenscad.svg', '/examples/manifest.json')) {
-        $assetResp = Invoke-WebRequest -UseBasicParsing -Uri "$baseUrl$asset" -TimeoutSec 5
+    foreach ($asset in @('/style.css', '/js/main.js', '/icon.svg')) {
+        $assetResp = Invoke-WebRequest -Uri "$baseUrl$asset" -UseBasicParsing -TimeoutSec 5
         if ($assetResp.StatusCode -ne 200 -or $assetResp.RawContentLength -le 0) {
-            throw "Asset check failed for $asset (status $($assetResp.StatusCode))"
+            throw "Embedded asset '$asset' check failed (HTTP $($assetResp.StatusCode), bytes $($assetResp.RawContentLength))."
+        }
+        Write-Log 'INFO' "Verified embedded asset '$asset' ($($assetResp.RawContentLength) bytes)."
+    }
+
+    $designsResp = Invoke-RestMethod -Uri "$baseUrl/api/designs" -Method Get -TimeoutSec 5
+    $designsJson = $designsResp | ConvertTo-Json -Depth 6
+    if ($designsJson -notmatch 'starter-case\.reopenscad') {
+        throw "GET /api/designs did not include starter-case.reopenscad. Response: $designsJson"
+    }
+    Write-Log 'INFO' "Verified /api/designs includes starter-case.reopenscad."
+
+    # 7. Verify portable state files inside data\cache\reopenscad\
+    $viewerInfoFile = Join-Path $stateDir "viewer-$Port.json"
+    $designsFileName = if ($Port -eq 7373) { 'designs.json' } else { "designs-$Port.json" }
+    $designsInfoFile = Join-Path $stateDir $designsFileName
+
+    foreach ($sf in @($viewerInfoFile, $designsInfoFile)) {
+        if (-not (Test-Path -LiteralPath $sf -PathType Leaf)) {
+            throw "Expected portable viewer state file missing: '$sf'"
         }
     }
-    $manifest = (Invoke-WebRequest -UseBasicParsing -Uri "$baseUrl/examples/manifest.json" -TimeoutSec 5).Content | ConvertFrom-Json
-    if ($null -eq $manifest) {
-        throw 'examples/manifest.json parsed to null'
+    Write-Log 'INFO' "Verified portable viewer state files under '$stateDir'."
+
+    Stop-PortableViewer -Process $viewerProc -ViewerPort $Port -StateDir $stateDir
+    $viewerProc = $null
+    Write-Log 'INFO' "Stopped viewer run #1."
+
+    # 8. Viewer restart #2 & persistence check
+    $stdOut2 = Join-Path $effectiveLogDir 'viewer-run2.stdout.log'
+    $stdErr2 = Join-Path $effectiveLogDir 'viewer-run2.stderr.log'
+    Write-Log 'INFO' "Starting viewer run #2 on 127.0.0.1:$Port"
+    $viewerProc = Start-PortableViewer -ExePath $exePath -DesignPath $starterDesign -ViewerPort $Port -WorkDir $copyDir -StdOutPath $stdOut2 -StdErrPath $stdErr2
+    Wait-ForViewer -ViewerPort $Port -WaitSeconds $TimeoutSeconds
+
+    $designsAfter = (Invoke-RestMethod -Uri "$baseUrl/api/designs" -Method Get -TimeoutSec 5) | ConvertTo-Json -Depth 6
+    if ($designsAfter -notmatch 'starter-case\.reopenscad') {
+        throw "Persisted design list missing starter-case.reopenscad after restart. Response: $designsAfter"
     }
+    Write-Log 'INFO' "Verified design list persisted across viewer restart."
 
-    Write-Host '2. Verifying MCP endpoint (/mcp JSON-RPC 2.0 over POST)...'
-    $getMcpStatus = 0
-    try {
-        Invoke-WebRequest -UseBasicParsing -Uri "$baseUrl/mcp" -Method Get -TimeoutSec 5 | Out-Null
-    } catch {
-        if ($_.Exception.Response) {
-            $getMcpStatus = [int]$_.Exception.Response.StatusCode
-        }
-    }
-    if ($getMcpStatus -ne 405) {
-        throw "Expected GET /mcp to return 405 Method Not Allowed, got $getMcpStatus"
-    }
+    Stop-PortableViewer -Process $viewerProc -ViewerPort $Port -StateDir $stateDir
+    $viewerProc = $null
 
-    $mcpInitBody = '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"smoke-test","version":"1.0"}}}'
-    $mcpInitResp = Invoke-RestMethod -Uri "$baseUrl/mcp" -Method Post -ContentType 'application/json' -Body $mcpInitBody -TimeoutSec 5
-    if (-not $mcpInitResp.result.serverInfo.name) {
-        throw 'MCP initialize response missing result.serverInfo.name'
-    }
-
-    $mcpToolsBody = '{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}'
-    $mcpToolsResp = Invoke-RestMethod -Uri "$baseUrl/mcp" -Method Post -ContentType 'application/json' -Body $mcpToolsBody -TimeoutSec 5
-    if (-not $mcpToolsResp.result.tools -or $mcpToolsResp.result.tools.Count -eq 0) {
-        throw 'MCP tools/list returned no tools'
-    }
-
-    Write-Host '3. Verifying minimal .scad render and STL export...'
-    $renderBody = '{"code":"cube([10,10,10]);","mode":"preview","requestId":"smoke-render-1"}'
-    $renderResp = Invoke-RestMethod -Uri "$baseUrl/api/render" -Method Post -ContentType 'application/json' -Body $renderBody -TimeoutSec 15
-    if ($renderResp.ok -ne $true) {
-        throw 'POST /api/render did not return ok=true'
-    }
-
-    $exportBody = '{"code":"cube([10,10,10]);","format":"stl","name":"smoke-cube"}'
-    $exportResp = Invoke-WebRequest -UseBasicParsing -Uri "$baseUrl/api/export" -Method Post -ContentType 'application/json' -Body $exportBody -TimeoutSec 15
-    if ($exportResp.StatusCode -ne 200 -or $exportResp.RawContentLength -le 84) {
-        throw "POST /api/export failed or returned empty STL (status $($exportResp.StatusCode), bytes $($exportResp.RawContentLength))"
-    }
-
-    Write-Host '4. Verifying workspace creation and persistence across restart...'
-    $testCode = 'cube([12,12,12]);'
-    $createBody = (@{ code = $testCode; name = 'Smoke Persistence' } | ConvertTo-Json -Compress)
-    $createResp = Invoke-RestMethod -Uri "$baseUrl/api/designs" -Method Post -ContentType 'application/json' -Body $createBody -TimeoutSec 5
-    $designId = $createResp.designId
-    if ([string]::IsNullOrWhiteSpace($designId)) {
-        throw 'POST /api/designs did not return designId'
-    }
-
-    Stop-PortableServer -StdoutTask $run1.StdoutTask -StderrTask $run1.StderrTask -StdoutPath $stdout1 -StderrPath $stderr1
-    $run1 = $null
-
-    $savedJsonPath = Join-Path $dataDir "$designId.json"
-    if (-not (Test-Path -LiteralPath $savedJsonPath -PathType Leaf)) {
-        throw "Expected persisted workspace file inside data/: $savedJsonPath"
-    }
-
-    Write-Host '--- Run 2: Restarting server and verifying persisted design ---'
-    $run2 = Start-PortableServer -RootPath $testRoot -DataPath $dataDir -ListenPort $Port -ReadyTimeoutSeconds $TimeoutSeconds -StdoutPath $stdout2 -StderrPath $stderr2
-
-    $loadedResp = Invoke-RestMethod -Uri "$baseUrl/api/designs/$designId" -Method Get -TimeoutSec 5
-    if ($loadedResp.workspace.code -ne $testCode) {
-        throw "Persisted code mismatch after restart. Expected '$testCode', got '$($loadedResp.workspace.code)'"
-    }
-
-    Stop-PortableServer -StdoutTask $run2.StdoutTask -StderrTask $run2.StderrTask -StdoutPath $stdout2 -StderrPath $stderr2
-    $run2 = $null
-
-    Write-Host '[PASS] All automated Windows portable smoke tests passed.'
+    Write-Log 'INFO' "ALL PORTABLE SMOKE TESTS PASSED."
+    exit 0
+} catch {
+    Write-Log 'ERROR' "Smoke test failed: $($_.Exception.Message)"
+    exit 3
 } finally {
-    if ($null -ne $run1) {
-        Stop-PortableServer -StdoutTask $run1.StdoutTask -StderrTask $run1.StderrTask -StdoutPath (Join-Path $LogDir 'server-run1-stdout.log') -StderrPath (Join-Path $LogDir 'server-run1-stderr.log')
+    if ($null -ne $viewerProc -and -not $viewerProc.HasExited) {
+        try {
+            Stop-Process -Id $viewerProc.Id -Force -ErrorAction SilentlyContinue
+        } catch {
+            # Best-effort cleanup
+        }
     }
-    if ($null -ne $run2) {
-        Stop-PortableServer -StdoutTask $run2.StdoutTask -StderrTask $run2.StderrTask -StdoutPath (Join-Path $LogDir 'server-run2-stdout.log') -StderrPath (Join-Path $LogDir 'server-run2-stderr.log')
-    }
-    Stop-PortableServer
+    $env:XDG_CACHE_HOME = $prevXdgCache
+    $env:REOPENSCAD_NO_UPDATE_CHECK = $prevNoUpdate
 
-    if (Test-Path -LiteralPath $testParent) {
-        Remove-Item -LiteralPath $testParent -Recurse -Force -ErrorAction SilentlyContinue
+    if (-not $KeepTemp -and (Test-Path -LiteralPath $tempBase)) {
+        try {
+            Remove-Item -LiteralPath $tempBase -Recurse -Force -ErrorAction SilentlyContinue
+        } catch {
+            Write-Log 'WARN' "Could not remove temporary directory '$tempBase': $($_.Exception.Message)"
+        }
     }
 }

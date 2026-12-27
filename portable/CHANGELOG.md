@@ -1,32 +1,40 @@
 # Portable Fork Changelog
 
-This fork adds minimal, additive Windows x64 portable packaging around upstream ReOpenSCAD without modifying upstream Rust, frontend, tests, manifests, or lockfiles.
+Every fork-specific file added or modified relative to upstream is documented here with its purpose and upstream-merge impact.
 
-## Fork-added files
+## Current fork baseline (aligned to upstream v2)
 
-| Path | Purpose | Upstream overlap | Merge impact |
+| File | Status | Purpose | Upstream-merge impact |
 | --- | --- | --- | --- |
-| `.github/workflows/windows-portable.yml` | Manual (`workflow_dispatch`) Windows x64 build, staging, smoke-test trigger, ZIP + SHA-256 artifact upload | None (no `.github/` in upstream) | Low; recheck Cargo manifest path, binary name, and runtime asset list |
-| `portable/windows/Start-ReOpenSCAD.cmd` | Double-click launcher: resolves `%~dp0`, sets `REOPENSCAD_WEB_ROOT` and `REOPENSCAD_DATA_DIR`, enforces `127.0.0.1` loopback, polls `/api/health`, opens browser only when ready | None | Low; recheck binary name, default port, bind flags, and `/api/health` |
-| `portable/windows/README-PORTABLE.md` | End-user usage, `data/` persistence, browser cache/`localStorage` limits, port override, local MCP URL, known Windows limitations | None | Low; update if ports, MCP route, or Windows limitations change |
-| `portable/windows/smoke-test.ps1` | Automated smoke test against staged `ReOpenSCAD-Portable` in a path with spaces (UI/assets, `POST /mcp`, render/STL export, restart persistence) | None | Medium; recheck `/api/health`, `/api/render`, `/api/export`, `/api/designs`, and `/mcp` contracts |
-| `portable/CHANGELOG.md` | Fork file inventory and upstream-sync verification checklist | None | None |
-| `AGENTS.md` | Repository agent operating rules for the fork | None | None |
-| `ReopenscadPortableHowTo.md` | Staged packaging playbook and acceptance criteria | None | None |
+| `.github/workflows/windows-portable.yml` | Fork-only (updated for v2) | Manual (`workflow_dispatch`) Windows x64 build of `reopenscad.exe` (`cargo build --release --locked -p reopenscad`), staging of `examples/` + `designs/` + `data/cache/`, smoke-test execution, and ZIP + SHA-256 artifact upload | None (isolated workflow filename) |
+| `portable/windows/Start-ReOpenSCAD.cmd` | Fork-only (updated for v2) | Portable Windows launcher: validates `PORT` (default `7373`), ensures `data\cache\` is writable, sets `XDG_CACHE_HOME=data\cache` and `REOPENSCAD_NO_UPDATE_CHECK=1`, opens `examples\starter-case.reopenscad` or a passed/dragged `.reopenscad` file on `127.0.0.1` | None |
+| `portable/windows/smoke-test.ps1` | Fork-only (updated for v2) | Copies staged package to a temp path containing spaces and verifies `guide`, `check` (pass and `-D` fail), `info`, `render` (PNG header), `export` (STL output), viewer HTTP endpoints (`/api/viewer`, `/`, `/js/app.js`, `/style.css`, `/api/designs`), portable state under `data\cache\reopenscad\`, clean `/api/quit` shutdown, and restart persistence | None |
+| `portable/windows/starter-case.reopenscad` | Fork-only (added for v2) | Minimal 2-part example design copied to `examples\starter-case.reopenscad` for double-click launch and smoke tests | None |
+| `portable/windows/README-PORTABLE.md` | Fork-only (updated for v2) | End-user documentation for the portable v2 Windows ZIP (viewer, CLI, env vars, data storage, removal) | None |
+| `portable/CHANGELOG.md` | Fork-only (updated for v2) | Inventory of fork files, rationale, and upstream-sync checks | None |
+| `README.md` | Minimal edit (updated for v2) | Adds a short "Windows portable releases" section below the upstream hero image | Low (small top-of-file conflict on README updates) |
+| `AGENTS.md` | Fork-only | Repository workflow and safety rules for agent-assisted maintenance | None |
+| `ReopenscadPortableHowTo.md` | Fork-only (historical v1 guide) | Original v1 portable packaging plan and acceptance criteria (superseded by upstream v2 rewrite; kept for history) | None |
 
-## Upstream-owned files modified
+## Removed v1 fork modifications
 
-| Path | Change | Reason | Merge impact |
-| --- | --- | --- | --- |
-| `web/backend/src/main.rs` | Guard `fs::File::open(&self.root)?.sync_all()` in `persist` (line 1551) with `#[cfg(unix)]` | `fs::File::open` on a directory fails on Windows with `Access is denied. (os error 5)`, blocking `POST /api/designs` | Low; keep `#[cfg(unix)]` if upstream has not fixed Windows directory `sync_all` |
+- `web/backend/src/main.rs`: the v1 fork patch gating Unix directory `sync_all()` was removed during the sync to upstream v2 because `web/` no longer exists in upstream. **No upstream Rust source files are modified in v2.**
 
-## Assumptions to recheck after every upstream merge
+## Upstream sync assumptions checklist (ReOpenSCAD v2)
 
-1. **Binary name and Cargo manifest**: `web/backend/Cargo.toml` defines `name = "reopenscad-server"` with default binary `src/main.rs` producing `web/backend/target/release/reopenscad-server.exe` using default features (`[]`).
-2. **Runtime resource paths**: `REOPENSCAD_WEB_ROOT` is still honored in `web/backend/src/main.rs`, fonts remain embedded via `include_bytes!` in `web/backend/src/engine/typeface.rs`, and the staged `web/` whitelist (`index.html`, `app.js`, `styles.css`, `legacy-assets/icons/reopenscad.svg`, `logos/*.svg`, `media/*`, `examples/*`) covers all files requested by `index.html` and `app.js`.
-3. **Default port and bind address**: `HOST` defaults to `127.0.0.1`, `PORT` defaults to `5180`, `--host` and `--port` CLI flags remain supported, and `Host`/`Origin` loopback validation remains intact.
-4. **Storage and `REOPENSCAD_DATA_DIR`**: `REOPENSCAD_DATA_DIR` selects filesystem workspace storage, `DATABASE_URL` stays empty in the launcher so Postgres is not selected, and no new state paths are written outside `data/`.
-5. **MCP transport and endpoint**: `/mcp` remains JSON-RPC 2.0 over `POST` (`GET` returns `405`) supporting `initialize` and `tools/list`, and `/api/health`, `/api/render`, `/api/export`, `/api/designs` keep their expected HTTP contracts.
-6. **Rust toolchain and lockfile**: `web/backend/Cargo.lock` format (`version = 4`) and any new crate dependencies (especially native C/OpenSSL/Windows crates) remain compatible with `dtolnay/rust-toolchain@stable` (`x86_64-pc-windows-msvc`) and `--locked`.
-7. **GitHub Actions versions**: `actions/checkout@v4`, `dtolnay/rust-toolchain@stable`, `actions/upload-artifact@v4`, and `windows-latest` remain current and supported.
-8. **Windows-specific upstream gaps**: Check whether upstream replaced `/dev/urandom` reads in `assetstore::mint_token()` and ID/share-token generators, or added Windows console shutdown handling.
+When syncing from upstream in the future, re-verify:
+
+1. Workspace package and binary name: `reopenscad` (`target/x86_64-pc-windows-msvc/release/reopenscad.exe`) built from root `Cargo.toml`.
+2. Zero external crate dependencies (or update `Cargo.lock` caching in `.github/workflows/windows-portable.yml` if dependencies are introduced).
+3. Viewer UI assets remain embedded into `reopenscad.exe` by `crates/cli/build.rs` (no separate static web root required).
+4. Default viewer port (`7373`) and loopback-only binding (`127.0.0.1`).
+5. Viewer cache directory resolution checks `XDG_CACHE_HOME` before `LOCALAPPDATA` (`crates/cli/src/viewer/hub.rs`) and writes `viewer-<port>.json` / `designs.json` / `designs-<port>.json` under `reopenscad/`.
+6. Update check suppression env var remains `REOPENSCAD_NO_UPDATE_CHECK=1` (`crates/cli/src/update.rs`).
+7. CLI subcommands and viewer routes used by `smoke-test.ps1`: `guide`, `check`, `info`, `render`, `export`, `open`, `GET /api/viewer`, `GET /api/designs`, `POST /api/quit` (with `X-Viewer-Token`), and static routes `/`, `/js/app.js`, `/style.css`.
+8. `designs/` directory and `LICENSE` file remain present at repository root.
+9. Windows compatibility of any newly introduced `#[cfg(unix)]` / filesystem / locking code (note: `progress.rs` relies on `File::try_lock`, stabilized in Rust 1.89).
+
+## History
+
+- `2026-12-27` (branch `sync/upstream-v2`): Merged upstream v2 rewrite (`5ef4533`), dropped obsolete `web/backend/src/main.rs` patch, and migrated portable build, launcher, starter design, smoke tests, and documentation from v1 web server to v2 CLI + embedded viewer.
+- Backup branch prior to sync: `backup/v1-before-v2-sync` (`b254c15`).

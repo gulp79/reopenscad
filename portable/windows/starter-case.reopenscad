@@ -1,0 +1,23 @@
+// Requirements: plug-in lid for the sensor case, PETG, 0.4 mm nozzle.
+// Decisions: 0.3 mm gap, because 0.2 mm was too tight in the first print.
+
+wall = 2;
+fit  = 0.3;
+size = [80, 50, 30];
+
+module case() difference() {
+    cube(size);
+    translate([wall, wall, wall]) cube([size.x - 2*wall, size.y - 2*wall, size.z]);
+}
+
+module lid() {
+    translate([0, 0, size.z]) cube([size.x, size.y, wall]);
+    translate([wall + fit, wall + fit, size.z - 4])
+        cube([size.x - 2*(wall + fit), size.y - 2*(wall + fit), 4]);
+}
+
+part("Case") case();
+part("Lid", print=[180, 0, 0]) lid();
+
+check(travel("Lid", [0, 0, 20]) >= 20, "lid lifts off");
+check(thickness("Case") >= 1.6, "walls are printable");
